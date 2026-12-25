@@ -27,3 +27,13 @@ export function collapseAfter(columns, depth) {
 export function shouldExpand(entry, extend=false, toggle=false) {
   return entry.directory && !extend && !toggle;
 }
+
+// Drag data only carries a sentinel. The source is taken from this app's
+// current selection; a dragged, previously unselected file stays single.
+export function dragSelection(generation, selected, entry) {
+  if(entry.directory)return null;
+  return {generation,ids:selected.includes(entry.id)?[...new Set(selected)]:[entry.id]};
+}
+export function draftKey(source, name) {
+  return JSON.stringify([source,name]);
+}
