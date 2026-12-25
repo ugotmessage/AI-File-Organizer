@@ -4,7 +4,7 @@ import {createPreviewQueue} from "./native-queue.mjs";
 import {createRoot} from "react-dom/client";
 import {transition} from "./keyboard.mjs";
 import "./style.css";
-import {Workbench} from "./Workbench";
+import {Workbench} from "./FileWorkbench";
 const entries=[
   {name:"sample.txt",kind:"text",label:"文字"},
   {name:"sample.png",kind:"image",label:"圖片"},

@@ -20,3 +20,10 @@ test('multi-select, toggle and range',()=>{
   assert.deepEqual(selectEntry([10,12],10,order,10,false,true),[12]);
   assert.deepEqual(selectEntry([10],3,order,10,false,false),[3]);
 });
+
+import { readdirSync } from 'node:fs';
+test('source module basenames do not collide on case-insensitive platforms',()=>{
+  const files=readdirSync(new URL('./src/',import.meta.url)).filter(name=>/\.(?:mjs|js|jsx|ts|tsx)$/.test(name));
+  const keys=files.map(name=>name.replace(/\.(?:mjs|js|jsx|ts|tsx)$/,'').toLowerCase());
+  assert.equal(new Set(keys).size,keys.length,'Ambiguous module basenames can resolve incorrectly on Windows and macOS');
+});
