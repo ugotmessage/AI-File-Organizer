@@ -44,8 +44,7 @@ jobs:
       - name: Build macOS test application
         if: runner.os == 'macOS'
         run: npm run tauri -- build --bundles app --config '{"bundle":{"active":true,"icon":["icons/icon.icns","icons/icon.png"]}}'
-      - name: Test native fixture safety
-        if: runner.os == 'macOS'
+      - name: Test read-only scope and native fixture safety
         run: cargo test --release --manifest-path src-tauri/Cargo.toml
       - name: Pack macOS test application
         if: runner.os == 'macOS'

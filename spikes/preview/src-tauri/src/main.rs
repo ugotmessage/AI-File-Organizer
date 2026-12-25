@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod workbench;
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::{ffi::CString, fs, os::unix::ffi::OsStrExt};
@@ -51,10 +53,15 @@ mod native {
                     return Err("僅允許合成測試檔案".into());
                 }
                 let path = fixtures.0.path().join(&name);
-                Some(CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?)
+                Some(path)
             }
             None => None,
         };
+        present_path(&app, path).await
+    }
+
+    pub async fn present_path(app: &AppHandle, path: Option<std::path::PathBuf>) -> Result<(), String> {
+        let path = path.map(|p| CString::new(p.as_os_str().as_bytes())).transpose().map_err(|e| e.to_string())?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
             // SAFETY: FFI called on AppKit main thread; CString lives through
@@ -109,9 +116,17 @@ mod native {
 
 fn main() {
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(workbench::Store::default())
         .invoke_handler(tauri::generate_handler![
             native::native_available,
             native::set_native_preview,
+            workbench::choose_root,
+            workbench::browse_enter,
+            workbench::browse_up,
+            workbench::browse_refresh,
+            workbench::preview_selected,
+            workbench::close_workbench_preview,
         ]);
     #[cfg(target_os = "macos")]
     let builder = {
@@ -119,6 +134,7 @@ fn main() {
         builder
         .setup(|app| {
             app.manage(native::PreviewFixtures::new()?);
+            app.manage(workbench::PreviewSlot::default());
             Ok(())
         })
         .on_window_event(|window, event| {
