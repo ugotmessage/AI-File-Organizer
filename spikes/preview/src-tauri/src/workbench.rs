@@ -1,15 +1,18 @@
-// Read-only workbench. The dialog is the sole means of selecting a root.
-// The webview receives scoped, generation-bound entry IDs, never paths.
+// Read-only workbench and move-plan preview. Source roots require a native
+// dialog; destination suggestions may use explicit pasted paths. No move IPC.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
 use cap_fs_ext::OpenOptionsSyncExt;
 use cap_std::{ambient_authority, fs::{Dir, OpenOptions}};
-use serde::Serialize;
-use std::{io::Read, path::{Component, Path, PathBuf}, sync::Mutex};
+use serde::{Deserialize, Serialize};
+use std::{collections::{HashMap, HashSet}, io::Read, path::{Component, Path, PathBuf}, sync::Mutex};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 32;
+const MAX_BATCH: usize = 250;
+const MAX_DESTINATIONS: usize = 24;
+const MAX_DRAFT_ITEMS: usize = 2000;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 fn err(e: impl std::fmt::Display) -> String { e.to_string() }
@@ -49,10 +52,10 @@ fn descend(dir: &Dir, names: &[String]) -> Result<Dir, String> {
 struct Entry { id: usize, name: String, directory: bool, size: u64 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Listing { generation: u64, root_label: String, relative_path: Vec<String>, entries: Vec<Entry>, truncated: bool, skipped: usize }
-struct Root { dir: Dir, label: String }
+pub struct Listing { generation: u64, root_label: String, directory_path: String, relative_path: Vec<String>, entries: Vec<Entry>, truncated: bool, skipped: usize }
+struct Root { dir: Dir, label: String, path: PathBuf }
 #[derive(Default)]
-struct Browser { root: Option<Root>, listings: Vec<Listing>, generation: u64 }
+struct Browser { root: Option<Root>, listings: Vec<Listing>, generation: u64, destinations: Vec<Root>, drafts: Vec<DraftItem>, next_draft_id: u64 }
 #[derive(Default)]
 pub struct Store(Mutex<Browser>);
 impl Browser {
@@ -79,7 +82,9 @@ impl Browser {
             entries.push(Entry { id: entries.len(), name, directory: meta.is_dir(), size: if meta.is_file() {meta.len()} else {0} });
         }
         self.generation += 1;
-        let listing = Listing { generation: self.generation, root_label: self.root.as_ref().ok_or("沒有來源")?.label.clone(), relative_path: names, entries, truncated, skipped };
+        let root = self.root.as_ref().ok_or("沒有來源")?;
+        let directory_path = display_path(&names.iter().fold(root.path.clone(), |p, n| p.join(n)));
+        let listing = Listing { generation: self.generation, root_label: root.label.clone(), directory_path, relative_path: names, entries, truncated, skipped };
         // Keep visible ancestors valid; invalidate replaced columns and descendants.
         self.listings.truncate(depth);
         self.listings.push(listing.clone());
@@ -130,7 +135,8 @@ fn root_from(home: &Path, picked: &Path) -> Result<Root, String> {
     if names.is_empty() { return Err("請選擇家目錄內的子資料夾（例如 Downloads）".into()); }
     let base = Dir::open_ambient_dir(&home, ambient_authority()).map_err(err)?;
     let dir = descend(&base, &names)?;
-    Ok(Root { dir, label: names.join(" / ") })
+    let path = names.iter().fold(home, |p, part| p.join(part));
+    Ok(Root { dir, label: names.join(" / "), path })
 }
 #[tauri::command]
 pub async fn choose_root(app: AppHandle, store: State<'_, Store>) -> Result<Option<Listing>, String> {
@@ -140,8 +146,11 @@ pub async fn choose_root(app: AppHandle, store: State<'_, Store>) -> Result<Opti
     let root = root_from(&home, &path)?;
     let mut browser = store.0.lock().map_err(err)?;
     // Preserve previous view if the newly chosen directory cannot be read.
-    let mut next = Browser { generation: browser.generation, root: Some(root), listings: Vec::new() };
+    let mut next = Browser { generation: browser.generation, root: Some(root), listings: Vec::new(), ..Default::default() };
     let listing = next.list(vec![])?;
+    next.destinations = std::mem::take(&mut browser.destinations);
+    next.drafts = std::mem::take(&mut browser.drafts);
+    next.next_draft_id = browser.next_draft_id;
     *browser = next;
     Ok(Some(listing))
 }
@@ -171,6 +180,219 @@ pub async fn browse_refresh(store: State<'_, Store>, generation: u64) -> Result<
     let names = browser.current(generation)?.relative_path.clone();
     browser.list(names)
 }
+// Destination registration and plan generation are metadata-only. No file
+// creation, move, rename, removal, or permanent grant is performed here.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Destination { id: usize, label: String, path: String }
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MoveTarget {
+    Shortcut { id: usize },
+    Folder { generation: u64, id: usize },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MovePlanRow {
+    id: usize,
+    name: String,
+    size: u64,
+    status: &'static str,
+    reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovePlan {
+    version: u32,
+    preview_only: bool,
+    source_generation: u64,
+    source: String,
+    destination: String,
+    rows: Vec<MovePlanRow>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftItem {
+    id: u64,
+    name: String,
+    size: u64,
+    source: String,
+    destination: String,
+    status: &'static str,
+    reason: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedResult {
+    plan: MovePlan,
+    drafts: Vec<DraftItem>,
+    staged: usize,
+    omitted: usize,
+}
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+fn pasted_destination(home: &Path, value: &str) -> Result<Root, String> {
+    if value.is_empty() || value.len() > 32768 || value.contains('\0') {
+        return Err("請貼上有效的資料夾路徑".into());
+    }
+    let raw = Path::new(value);
+    let picked = if let Ok(relative) = raw.strip_prefix("~") {
+        home.join(relative)
+    } else {
+        raw.to_path_buf()
+    };
+    if !picked.is_absolute() {
+        return Err("請使用完整絕對路徑或 ~/ 開頭的路徑".into());
+    }
+    root_from(home, &picked)
+}
+
+impl Browser {
+    fn register_destination(&mut self, root: Root) -> Result<Destination, String> {
+        if let Some(id) = self.destinations.iter().position(|r| r.path == root.path) {
+            // Replace with the just-validated capability without duplicating the shortcut.
+            self.destinations[id] = root;
+            return Ok(self.destination_info(id));
+        }
+        if self.destinations.len() >= MAX_DESTINATIONS {
+            return Err("此測試版最多 24 個本次工作階段的目的地".into());
+        }
+        let id = self.destinations.len();
+        self.destinations.push(root);
+        Ok(self.destination_info(id))
+    }
+    fn destination_info(&self, id: usize) -> Destination {
+        let root = &self.destinations[id];
+        Destination { id, label: root.label.clone(), path: display_path(&root.path) }
+    }
+    fn plan(&self, generation: u64, ids: &[usize], target: &MoveTarget) -> Result<MovePlan, String> {
+        if ids.is_empty() || ids.len() > MAX_BATCH {
+            return Err("每份計畫需選取 1–250 個項目".into());
+        }
+        let listing = self.current(generation)?;
+        let source_root = self.root.as_ref().ok_or("請先選擇來源")?;
+        let source_path = listing.relative_path.iter().fold(source_root.path.clone(), |p, n| p.join(n));
+        let source_dir = self.open_dir(&listing.relative_path)?;
+        let (dest_dir, dest_path) = match target {
+            MoveTarget::Shortcut { id } => {
+                let dest = self.destinations.get(*id).ok_or("沒有此目的地捷徑")?;
+                (dest.dir.try_clone().map_err(err)?, dest.path.clone())
+            }
+            MoveTarget::Folder { generation, id } => {
+                let target_listing = self.current(*generation)?;
+                let entry = target_listing.entries.get(*id).filter(|e| e.directory).ok_or("目的地不是有效資料夾")?;
+                let mut names = target_listing.relative_path.clone();
+                names.push(entry.name.clone());
+                let path = names.iter().fold(source_root.path.clone(), |p, n| p.join(n));
+                (self.open_dir(&names)?, path)
+            }
+        };
+        let mut distinct = HashSet::new();
+        let mut folded = HashMap::new();
+        for &id in ids {
+            if !distinct.insert(id) { return Err("選取項目重複".into()); }
+            let entry = listing.entries.get(id).ok_or("清單已變更，請重新選取")?;
+            *folded.entry(entry.name.to_lowercase()).or_insert(0usize) += 1;
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let entry = &listing.entries[id];
+            let (status, reason) = if entry.directory || !allowed(&entry.name) {
+                ("blocked", "目前只規劃一般檔案，資料夾搬移尚未開放")
+            } else if source_path == dest_path {
+                ("same", "已位於目的資料夾")
+            } else if folded.get(&entry.name.to_lowercase()).copied().unwrap_or(0) > 1 {
+                ("collision", "批次內檔名可能有大小寫衝突")
+            } else {
+                match source_dir.symlink_metadata(&entry.name) {
+                    Ok(meta) if safe_meta(&meta) && meta.is_file() && meta.len() == entry.size => {
+                        match dest_dir.symlink_metadata(&entry.name) {
+                            Ok(_) => ("collision", "目的地已有同名項目（不覆寫）"),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("candidate", "目前未見同名項目；尚待執行安全驗證"),
+                            Err(_) => ("blocked", "無法確認目的地項目狀態"),
+                        }
+                    }
+                    _ => ("blocked", "來源已變更、無法存取或不是一般檔案"),
+                }
+            };
+            rows.push(MovePlanRow { id, name: entry.name.clone(), size: entry.size, status, reason: reason.into() });
+        }
+        Ok(MovePlan { version: 1, preview_only: true, source_generation: generation, source: display_path(&source_path), destination: display_path(&dest_path), rows })
+    }
+
+    // Drafts are provisional user decisions, not executed operations or
+    // permanent learned examples. They intentionally contain no write token.
+    fn stage(&mut self, generation: u64, ids: &[usize], target: &MoveTarget) -> Result<StagedResult, String> {
+        let plan = self.plan(generation, ids, target)?;
+        let candidates: Vec<_> = plan.rows.iter().filter(|r| matches!(r.status, "candidate" | "collision")).collect();
+        let additional = candidates.iter().filter(|r| !self.drafts.iter().any(|d| d.source == plan.source && d.name == r.name)).count();
+        if self.drafts.len() + additional > MAX_DRAFT_ITEMS {
+            return Err("待整理清單最多 2,000 項，請先確認或移除部分項目".into());
+        }
+        for row in &candidates {
+            if let Some(existing) = self.drafts.iter_mut().find(|d| d.source == plan.source && d.name == row.name) {
+                existing.destination = plan.destination.clone();
+                existing.size = row.size;
+                existing.status = row.status;
+                existing.reason = row.reason.clone();
+            } else {
+                self.next_draft_id += 1;
+                self.drafts.push(DraftItem { id: self.next_draft_id, name: row.name.clone(), size: row.size,
+                    source: plan.source.clone(), destination: plan.destination.clone(), status: row.status, reason: row.reason.clone() });
+            }
+        }
+        let staged = candidates.len();
+        let omitted = plan.rows.len() - staged;
+        Ok(StagedResult { plan, drafts: self.drafts.clone(), staged, omitted })
+    }
+}
+
+#[tauri::command]
+pub async fn choose_destination(app: AppHandle, store: State<'_, Store>) -> Result<Option<Destination>, String> {
+    let home = app.path().home_dir().map_err(err)?;
+    let Some(picked) = app.dialog().file().set_directory(&home).blocking_pick_folder() else { return Ok(None); };
+    let path = picked.into_path().map_err(err)?;
+    let root = root_from(&home, &path)?;
+    store.0.lock().map_err(err)?.register_destination(root).map(Some)
+}
+#[tauri::command]
+pub async fn register_destination_path(app: AppHandle, store: State<'_, Store>, path: String) -> Result<Destination, String> {
+    let home = app.path().home_dir().map_err(err)?;
+    let root = pasted_destination(&home, &path)?;
+    store.0.lock().map_err(err)?.register_destination(root)
+}
+#[tauri::command]
+pub async fn list_destinations(store: State<'_, Store>) -> Result<Vec<Destination>, String> {
+    let browser = store.0.lock().map_err(err)?;
+    Ok((0..browser.destinations.len()).map(|id| browser.destination_info(id)).collect())
+}
+#[tauri::command]
+pub async fn plan_move(store: State<'_, Store>, generation: u64, ids: Vec<usize>, target: MoveTarget) -> Result<MovePlan, String> {
+    store.0.lock().map_err(err)?.plan(generation, &ids, &target)
+}
+
+#[tauri::command]
+pub async fn stage_move(store: State<'_, Store>, generation: u64, ids: Vec<usize>, target: MoveTarget) -> Result<StagedResult, String> {
+    store.0.lock().map_err(err)?.stage(generation, &ids, &target)
+}
+#[tauri::command]
+pub async fn list_drafts(store: State<'_, Store>) -> Result<Vec<DraftItem>, String> {
+    Ok(store.0.lock().map_err(err)?.drafts.clone())
+}
+#[tauri::command]
+pub async fn remove_draft(store: State<'_, Store>, id: u64) -> Result<Vec<DraftItem>, String> {
+    let mut browser = store.0.lock().map_err(err)?;
+    let before = browser.drafts.len();
+    browser.drafts.retain(|item| item.id != id);
+    if before == browser.drafts.len() { return Err("找不到此待整理項目".into()); }
+    Ok(browser.drafts.clone())
+}
+
 #[derive(Serialize)]
 pub struct Preview { kind: &'static str, content: String }
 #[cfg(target_os = "macos")]
@@ -269,6 +491,63 @@ mod tests {
         assert!(b.list(vec!["B".into(), "deep".into()]).is_err());
     }
     #[test]
+    fn move_plan_is_read_only_and_checks_collisions() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("Downloads");
+        let target = home.path().join("Archive");
+        std::fs::create_dir_all(source.join("folder")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(source.join("a.txt"), b"new").unwrap();
+        std::fs::write(source.join("b.txt"), b"candidate").unwrap();
+        std::fs::write(target.join("a.txt"), b"old").unwrap();
+        let mut b = Browser { root: Some(root_from(home.path(), &source).unwrap()), ..Default::default() };
+        let l = b.list(vec![]).unwrap();
+        let id = |name: &str| l.entries.iter().find(|e| e.name == name).unwrap().id;
+        let d = b.register_destination(pasted_destination(home.path(), "~/Archive").unwrap()).unwrap();
+        let ids = vec![id("a.txt"), id("b.txt"), id("folder")];
+        let plan = b.plan(l.generation, &ids, &MoveTarget::Shortcut { id: d.id }).unwrap();
+        assert!(plan.preview_only);
+        assert_eq!(plan.rows[0].status, "collision");
+        assert_eq!(plan.rows[1].status, "candidate");
+        assert_eq!(plan.rows[2].status, "blocked");
+        assert!(b.plan(l.generation, &[id("b.txt"),id("b.txt")], &MoveTarget::Shortcut { id: d.id }).is_err());
+        let internal = b.plan(l.generation, &[id("b.txt")], &MoveTarget::Folder { generation: l.generation, id: id("folder") }).unwrap();
+        assert!(internal.destination.ends_with("folder"));
+        assert_eq!(internal.rows[0].status, "candidate");
+        let first = b.stage(l.generation, &ids, &MoveTarget::Shortcut { id: d.id }).unwrap();
+        assert_eq!(first.staged, 2);
+        assert_eq!(first.omitted, 1);
+        assert_eq!(first.drafts.len(), 2);
+        let original_id = first.drafts.iter().find(|r| r.name == "b.txt").unwrap().id;
+        let changed = b.stage(l.generation, &[id("b.txt")], &MoveTarget::Folder { generation: l.generation, id: id("folder") }).unwrap();
+        assert_eq!(changed.drafts.len(), 2);
+        let item = changed.drafts.iter().find(|r| r.name == "b.txt").unwrap();
+        assert_eq!(item.id, original_id);
+        assert!(item.destination.ends_with("folder"));
+        assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(source.join("a.txt")).unwrap(), b"new");
+        assert!(!target.join("b.txt").exists());
+        assert!(!source.join("folder").join("b.txt").exists());
+        b.list(vec![]).unwrap();
+        assert!(b.plan(l.generation, &ids, &MoveTarget::Shortcut { id: d.id }).is_err());
+        assert_eq!(b.drafts.len(), 2);
+    }
+    #[test]
+    fn pasted_destination_scope_and_deduplication() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("Allowed")).unwrap();
+        assert!(pasted_destination(home.path(), "~/").is_err());
+        assert!(pasted_destination(home.path(), "../outside").is_err());
+        assert!(pasted_destination(home.path(), "~/Allowed/../Allowed").is_err());
+        assert!(pasted_destination(home.path(), "~/not-existent").is_err());
+        assert!(pasted_destination(home.path(), "file:///not-allowed").is_err());
+        let mut b = Browser::default();
+        let first = b.register_destination(pasted_destination(home.path(), "~/Allowed").unwrap()).unwrap();
+        let again = b.register_destination(pasted_destination(home.path(), "~/Allowed").unwrap()).unwrap();
+        assert_eq!(first.id, again.id);
+        assert_eq!(b.destinations.len(),1);
+    }
+    #[test]
     fn lists_one_thousand_fixtures() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("test");
@@ -289,6 +568,7 @@ mod tests {
         let l = b.list(vec![]).unwrap();
         assert_eq!(l.entries.len(), 1);
         assert!(b.list(vec!["escape".into()]).is_err());
+        assert!(pasted_destination(home.path(), "~/test/escape").is_err());
         std::fs::remove_file(root.join("a.txt")).unwrap();
         std::os::unix::fs::symlink(home.path(), root.join("a.txt")).unwrap();
         assert!(b.snapshot(l.generation, 0).is_err());

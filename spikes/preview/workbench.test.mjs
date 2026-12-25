@@ -45,3 +45,14 @@ test('only unmodified folder selection automatically opens a column',()=>{
   assert.equal(shouldExpand({directory:true},false,true),false);
   assert.equal(shouldExpand({directory:false}),false);
 });
+
+import {dragSelection,draftKey} from './src/workbench.mjs';
+test('internal drag preserves a selected batch, otherwise uses one file',()=>{
+  assert.deepEqual(dragSelection(12,[2,4],{id:4,directory:false}),{generation:12,ids:[2,4]});
+  assert.deepEqual(dragSelection(12,[2,4],{id:9,directory:false}),{generation:12,ids:[9]});
+  assert.equal(dragSelection(12,[2],{id:2,directory:true}),null);
+});
+test('draft keys keep same-named files in different directories separate',()=>{
+  assert.notEqual(draftKey('/a','test.txt'),draftKey('/b','test.txt'));
+  assert.notEqual(draftKey('/a/a','b'),draftKey('/a','a/b'));
+});

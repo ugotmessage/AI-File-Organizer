@@ -126,6 +126,13 @@ fn main() {
             workbench::browse_up,
             workbench::browse_focus,
             workbench::browse_refresh,
+            workbench::choose_destination,
+            workbench::register_destination_path,
+            workbench::list_destinations,
+            workbench::plan_move,
+            workbench::stage_move,
+            workbench::list_drafts,
+            workbench::remove_draft,
             workbench::preview_selected,
             workbench::close_workbench_preview,
         ]);
