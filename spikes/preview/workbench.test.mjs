@@ -27,3 +27,21 @@ test('source module basenames do not collide on case-insensitive platforms',()=>
   const keys=files.map(name=>name.replace(/\.(?:mjs|js|jsx|ts|tsx)$/,'').toLowerCase());
   assert.equal(new Set(keys).size,keys.length,'Ambiguous module basenames can resolve incorrectly on Windows and macOS');
 });
+
+import {replaceBranch,collapseAfter,shouldExpand} from './src/workbench.mjs';
+test('opening a sibling keeps the visible ancestors and replaces the right branch',()=>{
+  const root={generation:1,selection:[4],page:3},a={generation:2},child={generation:3},b={generation:4};
+  const columns=[root,a,child];
+  const next=replaceBranch(columns,1,b);
+  assert.deepEqual(next,[root,b]);
+  assert.equal(next[0],root);
+  assert.deepEqual(collapseAfter(next,0),[root]);
+  assert.deepEqual(replaceBranch(next,0,{generation:5}),[{generation:5}]);
+  assert.deepEqual(columns,[root,a,child]);
+});
+test('only unmodified folder selection automatically opens a column',()=>{
+  assert.equal(shouldExpand({directory:true}),true);
+  assert.equal(shouldExpand({directory:true},true,false),false);
+  assert.equal(shouldExpand({directory:true},false,true),false);
+  assert.equal(shouldExpand({directory:false}),false);
+});

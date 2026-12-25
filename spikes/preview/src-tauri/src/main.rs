@@ -124,6 +124,7 @@ fn main() {
             workbench::choose_root,
             workbench::browse_enter,
             workbench::browse_up,
+            workbench::browse_focus,
             workbench::browse_refresh,
             workbench::preview_selected,
             workbench::close_workbench_preview,

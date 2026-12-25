@@ -1,85 +1,197 @@
 import React,{useEffect,useMemo,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
-import {visibleEntries,selectEntry,PAGE_SIZE} from "./workbench.mjs";
+import {visibleEntries,selectEntry,PAGE_SIZE,replaceBranch,collapseAfter,shouldExpand} from "./workbench.mjs";
 import "./workbench.css";
 type Entry={id:number;name:string;directory:boolean;size:number};
 type Listing={generation:number;rootLabel:string;relativePath:string[];entries:Entry[];truncated:boolean;skipped:number};
 type Preview={kind:"text"|"image"|"native"|"unsupported";content:string};
+type Column={listing:Listing;query:string;sort:string;page:number;ids:number[];anchor:number|null;focus:number|null};
+const makeColumn=(listing:Listing):Column=>({listing,query:"",sort:"asc",page:0,ids:[],anchor:null,focus:null});
 const sizeLabel=(n:number)=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":(n/1048576).toFixed(1)+" MB";
+const shown=(column:Column)=>visibleEntries(column.listing.entries,column.query,column.sort) as Entry[];
 let queue:Promise<unknown>=Promise.resolve();
 function serialize<T>(call:()=>Promise<T>):Promise<T>{
   const next=queue.then(call,call);queue=next.catch(()=>{});return next;
 }
 export function Workbench({back}:{back:()=>void}){
-  const [view,setView]=useState<Listing|null>(null),[query,setQuery]=useState(""),[sort,setSort]=useState("asc");
-  const [page,setPage]=useState(0),[ids,setIds]=useState<number[]>([]),[anchor,setAnchor]=useState<number|null>(null),[focus,setFocus]=useState<number|null>(null);
+  const [columns,setColumns]=useState<Column[]>([]),[active,setActive]=useState(0);
   const [open,setOpen]=useState(false),[preview,setPreview]=useState<Preview|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
-  const listRef=useRef<HTMLDivElement>(null);
-  const entries=useMemo(()=>visibleEntries(view?.entries??[],query,sort) as Entry[],[view,query,sort]);
-  const selected=entries.find(e=>e.id===focus);
-  const safePage=Math.min(page,Math.max(0,Math.ceil(entries.length/PAGE_SIZE)-1));
-  const rows=entries.slice(safePage*PAGE_SIZE,(safePage+1)*PAGE_SIZE);
-  const pages=Math.max(1,Math.ceil(entries.length/PAGE_SIZE));
+  const pending=useRef(false);
+  const listRefs=useRef<(HTMLDivElement|null)[]>([]);
+  const panelRefs=useRef<(HTMLElement|null)[]>([]);
+  const focusRequest=useRef<number|null>(null);
+  const current=columns[active],view=current?.listing,deepest=columns.at(-1)?.listing;
+  const entries=useMemo(()=>current?shown(current):[],[current]);
+  const selected=entries.find(e=>e.id===current?.focus);
+  const activeGeneration=view?.generation;
+  const selectedId=selected?.id;
+  const activeFile=!!selected&&!selected.directory;
+  const showDetail=!!current&&(activeFile||current.ids.length>1);
+
   useEffect(()=>{
-    let active=true;
+    let valid=true;
     setPreview(null);
-    if(!open||!view||!selected||selected.directory){
+    if(!open||activeGeneration===undefined||selectedId===undefined||!activeFile){
       serialize(()=>invoke("close_workbench_preview")).catch(()=>{});
     }else{
-      const generation=view.generation,id=selected.id;
       serialize(async()=>{
         await invoke("close_workbench_preview");
-        if(!active)return null;
-        return invoke<Preview>("preview_selected",{generation,id});
-      }).then(p=>{if(active&&p)setPreview(p)}).catch(e=>{if(active)setError(String(e))});
+        if(!valid)return null;
+        return invoke<Preview>("preview_selected",{generation:activeGeneration,id:selectedId});
+      }).then(p=>{if(valid&&p)setPreview(p)}).catch(e=>{if(valid)setError(String(e))});
     }
-    return ()=>{active=false};
-  },[open,view?.generation,selected?.id,selected?.directory]);
+    return ()=>{valid=false};
+  },[open,activeGeneration,selectedId,activeFile]);
   useEffect(()=>()=>{serialize(()=>invoke("close_workbench_preview")).catch(()=>{});},[]);
-  async function navigate(command:string,args:Record<string,unknown>={}){
-    if(busy)return;
-    setBusy(true);setError("");setOpen(false);
+  useEffect(()=>{
+    if(focusRequest.current!==null){
+      listRefs.current[focusRequest.current]?.focus({preventScroll:true});
+      focusRequest.current=null;
+    }
+  },[columns,active,busy]);
+  useEffect(()=>{
+    if(current?.focus===null||current?.focus===undefined)return;
+    listRefs.current[active]?.querySelector('[data-entry-id="'+current.focus+'"]')
+      ?.scrollIntoView({block:"nearest",inline:"nearest"});
+  },[active,current?.focus,current?.page]);
+  useEffect(()=>{
+    // Reveal the newly opened rightmost column; leave vertical scroll in
+    // retained ancestor columns untouched (their generation keys stay stable).
+    panelRefs.current[columns.length-1]?.scrollIntoView({block:"nearest",inline:"nearest"});
+  },[deepest?.generation,columns.length]);
+
+  function patchColumn(depth:number, patch:Partial<Column>){
+    setColumns(old=>old.map((c,i)=>i===depth?{...c,...patch}:c));
+  }
+  function focusColumn(depth:number){
+    if(depth<0||depth>=columns.length)return;
+    if(depth!==active)setOpen(false);
+    setActive(depth);
+    listRefs.current[depth]?.focus({preventScroll:true});
+    panelRefs.current[depth]?.scrollIntoView({block:"nearest",inline:"nearest"});
+  }
+  async function navigate(command:string,args:Record<string,unknown>,mode:"replace"|"trim",focusDepth:number){
+    if(pending.current)return;
+    pending.current=true;setBusy(true);setError("");setOpen(false);
     try{
       await serialize(()=>invoke("close_workbench_preview"));
       const next=await invoke<Listing|null>(command,args);
-      if(next){setView(next);setQuery("");setPage(0);setIds([]);setFocus(null);setAnchor(null);}
-    }catch(e){setError(String(e));}finally{setBusy(false);listRef.current?.focus();}
+      if(next){
+        const depth=next.relativePath.length;
+        setColumns(old=>mode==="trim"
+          ?collapseAfter(old,depth)
+          :replaceBranch(old,depth,makeColumn(next)));
+        const nextFocus=mode==="trim"?depth:Math.min(focusDepth,depth);
+        focusRequest.current=nextFocus;
+        setActive(nextFocus);
+      }
+    }catch(e){setError(String(e));}
+    finally{pending.current=false;setBusy(false);}
   }
-  function choose(entry:Entry,extend=false,toggle=false){
-    setError("");setIds(selectEntry(ids,entry.id,entries.map(x=>x.id),anchor,extend,toggle));
-    if(!extend)setAnchor(entry.id);
-    setFocus(entry.id);setPage(Math.floor(entries.findIndex(x=>x.id===entry.id)/PAGE_SIZE));
+  function collapse(depth:number){
+    const column=columns[depth];
+    if(!column)return;
+    if(depth===columns.length-1){focusColumn(depth);return;}
+    void navigate("browse_focus",{generation:column.listing.generation},"trim",depth);
   }
-  function activate(entry:Entry){
-    if(!view)return;
-    if(entry.directory)void navigate("browse_enter",{generation:view.generation,id:entry.id});
-    else{choose(entry);setOpen(true);}
+  function enter(depth:number,entry:Entry,focusChild=false){
+    if(pending.current)return;
+    const column=columns[depth];
+    if(!column||!entry.directory)return;
+    setOpen(false);
+    const child=columns[depth+1];
+    if(child?.listing.relativePath[depth]===entry.name){
+      if(focusChild)focusColumn(depth+1);
+      else panelRefs.current[depth+1]?.scrollIntoView({block:"nearest",inline:"nearest"});
+      return;
+    }
+    void navigate("browse_enter",{generation:column.listing.generation,id:entry.id},"replace",focusChild?depth+1:depth);
+  }
+  function choose(depth:number,entry:Entry,extend=false,toggle=false,expand=true){
+    if(pending.current)return;
+    const column=columns[depth];
+    if(!column)return;
+    const ordered=shown(column).map(e=>e.id);
+    if(!ordered.includes(entry.id))return;
+    const ids=selectEntry(active===depth?column.ids:[],entry.id,ordered,active===depth?column.anchor:null,extend,toggle);
+    setError("");
+    if(depth!==active||entry.directory)setOpen(false);
+    setActive(depth);
+    patchColumn(depth,{ids,anchor:extend&&active===depth?column.anchor:entry.id,
+      focus:ids.includes(entry.id)?entry.id:(ids.at(-1)??null),
+      page:Math.floor(ordered.indexOf(entry.id)/PAGE_SIZE)});
+    listRefs.current[depth]?.focus({preventScroll:true});
+    if(expand&&shouldExpand(entry,extend,toggle))enter(depth,entry);
+    else if(depth<columns.length-1)collapse(depth);
   }
   function key(e:React.KeyboardEvent){
-    if(e.nativeEvent.isComposing||busy)return;
+    if(e.nativeEvent.isComposing||pending.current)return;
     if(e.key==="Escape"){setOpen(false);return;}
-    if(e.target!==listRef.current)return;
+    const depth=listRefs.current.findIndex(ref=>ref===e.target);
+    if(depth<0)return;
+    const column=columns[depth],items=shown(column);
+    const choice=items.find(x=>x.id===column.focus);
     if(e.key==="ArrowDown"||e.key==="ArrowUp"){
-      e.preventDefault();if(!entries.length)return;
-      const i=entries.findIndex(x=>x.id===focus);
-      choose(entries[Math.max(0,Math.min(entries.length-1,i<0?0:i+(e.key==="ArrowDown"?1:-1)))],e.shiftKey);return;
+      e.preventDefault();if(!items.length)return;
+      const i=items.findIndex(x=>x.id===column.focus);
+      choose(depth,items[Math.max(0,Math.min(items.length-1,i<0?0:i+(e.key==="ArrowDown"?1:-1)))],e.shiftKey);
+      return;
     }
-    if(e.key===" "&&!e.repeat&&selected&&!selected.directory){e.preventDefault();setOpen(v=>!v);}
-    if(e.key==="Enter"&&selected){e.preventDefault();activate(selected);}
+    if(e.key==="ArrowLeft"){e.preventDefault();focusColumn(depth-1);return;}
+    if(e.key==="ArrowRight"){
+      e.preventDefault();
+      if(choice?.directory)enter(depth,choice,true);
+      else if(columns[depth+1])focusColumn(depth+1);
+      return;
+    }
+    if(e.key===" "&&!e.repeat&&choice&&!choice.directory){
+      e.preventDefault();setActive(depth);setOpen(v=>!v);
+    }
+    if(e.key==="Enter"&&choice){
+      e.preventDefault();
+      if(choice.directory)enter(depth,choice,true);
+      else{setActive(depth);setOpen(true);}
+    }
+  }
+  function filter(patch:Partial<Column>){
+    if(!current)return;
+    setOpen(false);setError("");
+    patchColumn(active,{...patch,page:0,ids:[],focus:null,anchor:null});
   }
   return <main className="wb" onKeyDown={key}>
-    <header><div><h1>AI File Organizer</h1><small>檔案整理工作台</small></div><div className="wb-actions"><button disabled={busy} onClick={()=>void navigate("choose_root")}>選擇資料夾</button><button disabled={busy} onClick={back}>預覽測試</button></div></header>
-    <div className="wb-columns">
-      <aside><h2>來源</h2>{view?<><div className="root-label">{view.rootLabel}</div><div className="crumbs">{view.relativePath.map((p,i)=><p key={i}>↳ {p}</p>)}</div><button disabled={busy||!view.relativePath.length} onClick={()=>void navigate("browse_up",{generation:view.generation})}>上一層</button><h3>子資料夾</h3><div className="folders">{entries.filter(e=>e.directory).slice(0,100).map(e=><button key={e.id} onClick={()=>activate(e)}>{e.name}</button>)}</div></>:<p>尚未選擇資料夾。</p>}<hr/><small>↑ ↓ 選取　Space 預覽<br/>Enter 開啟資料夾<br/>Shift 範圍選取；⌘ / Ctrl 多選</small></aside>
-      <section className="wb-list"><div className="wb-toolbar"><h2>{view?.relativePath.at(-1)??view?.rootLabel??"檔案清單"}</h2>{view&&<button disabled={busy} onClick={()=>void navigate("browse_refresh",{generation:view.generation})}>重新整理</button>}</div><div className="filters"><input aria-label="搜尋" placeholder="搜尋目前資料夾" disabled={!view} value={query} onChange={e=>{setQuery(e.target.value);setPage(0);setIds([]);setFocus(null);setOpen(false);}}/><select aria-label="排序" value={sort} onChange={e=>{setSort(e.target.value);setPage(0);setFocus(null);setIds([]);setOpen(false)}}><option value="asc">名稱 A–Z</option><option value="desc">名稱 Z–A</option><option value="size">大小</option></select></div>
-      {error&&<p role="alert" className="wb-error">{error}</p>}
-      {view?.truncated&&<p role="status">資料夾項目過多，僅列出前 20,000 項。</p>}
-      <div className="list-head"><span>名稱</span><span>大小</span></div><div className="wb-rows" tabIndex={0} role="listbox" aria-multiselectable="true" aria-label="檔案清單" ref={listRef}>
-      {rows.map(e=><div key={e.id} role="option" aria-selected={ids.includes(e.id)} className={"wb-entry "+(ids.includes(e.id)?"wb-selected ":"")+(focus===e.id?"wb-focus":"")} onClick={event=>{choose(e,event.shiftKey,event.metaKey||event.ctrlKey);listRef.current?.focus()}} onDoubleClick={()=>activate(e)}><span title={e.name}>{e.directory?"📁":"📄"} {e.name}</span><small>{e.directory?"—":sizeLabel(e.size)}</small></div>)}
-      {!rows.length&&<p className="empty">{busy?"讀取中…":view?"沒有符合項目":"選擇家目錄內的資料夾開始瀏覽"}</p>}</div>
-      <div className="wb-pagination"><small>{entries.length} 項 · 選取 {ids.length} 項</small><button disabled={safePage===0} onClick={()=>setPage(safePage-1)}>上一頁</button><span>{safePage+1} / {pages}</span><button disabled={safePage+1>=pages} onClick={()=>setPage(safePage+1)}>下一頁</button></div>
+    <header><div><h1>AI File Organizer</h1><small>檔案整理工作台</small></div><div className="wb-actions"><button className="wb-primary" disabled={busy} onClick={()=>void navigate("choose_root",{},"replace",0)}>選擇資料夾</button><button disabled={busy} onClick={back}>預覽測試</button></div></header>
+    <div className="wb-shell">
+      <aside className="wb-source"><h2>來源</h2>{columns.length?<><button className="root-label" disabled={busy} onClick={()=>collapse(0)} title={columns[0].listing.rootLabel}>{columns[0].listing.rootLabel}</button><p className="wb-subtle">已授權資料夾</p></>:<p>尚未選擇資料夾</p>}<div className="wb-shortcuts"><small>單擊資料夾展開右側</small><small>↑ ↓ 選取　← → 切換欄位</small><small>Space 預覽　Esc 關閉</small><small>Shift 範圍選取</small><small>⌘ / Ctrl 多選</small></div></aside>
+      <section className="wb-browser">
+        <div className="wb-toolbar"><nav className="wb-breadcrumb" aria-label="目前資料夾">{columns.map((c,i)=><React.Fragment key={c.listing.generation}>{i>0&&<span aria-hidden="true">›</span>}<button disabled={busy} title={c.listing.relativePath.at(-1)??c.listing.rootLabel} className={i===active?"wb-current":""} onClick={()=>collapse(i)}>{c.listing.relativePath.at(-1)??c.listing.rootLabel}</button></React.Fragment>)}</nav><button disabled={busy||!view} onClick={()=>view&&void navigate("browse_refresh",{generation:view.generation},"replace",active)}>重新整理</button></div>
+        <div className="wb-filters"><input aria-label="搜尋目前欄位" placeholder={view?"搜尋 "+(view.relativePath.at(-1)??view.rootLabel):"搜尋目前欄位"} disabled={!view||busy} value={current?.query??""} onChange={e=>filter({query:e.target.value})}/><select aria-label="目前欄位排序" disabled={!view||busy} value={current?.sort??"asc"} onChange={e=>filter({sort:e.target.value})}><option value="asc">名稱 A–Z</option><option value="desc">名稱 Z–A</option><option value="size">大小</option></select></div>
+        {error&&<p role="alert" className="wb-error">{error}</p>}
+        <div className="wb-track" aria-label="資料夾欄位">
+          {columns.map((column,depth)=>{
+            const listing=column.listing,items=shown(column);
+            const total=Math.max(1,Math.ceil(items.length/PAGE_SIZE)),page=Math.min(column.page,total-1);
+            const rows=items.slice(page*PAGE_SIZE,(page+1)*PAGE_SIZE);
+            const pathName=columns[depth+1]?.listing.relativePath[depth];
+            const label=listing.relativePath.at(-1)??listing.rootLabel;
+            return <section className={"wb-column"+(active===depth?" wb-active":"")} key={listing.generation} ref={el=>{panelRefs.current[depth]=el;}}>
+              <div className="wb-column-header"><h2 title={label}>{label}</h2><small>{items.length} 項</small></div>
+              {listing.truncated&&<p className="wb-warning">前 20,000 項</p>}
+              <div className="wb-rows" tabIndex={0} role="listbox" aria-multiselectable="true" aria-label={label+" 檔案清單"} ref={el=>{listRefs.current[depth]=el;}} onFocus={()=>{if(active!==depth){setOpen(false);setActive(depth);}}}>
+                {rows.map(entry=><div key={entry.id} data-entry-id={entry.id} role="option" aria-selected={column.ids.includes(entry.id)} className={"wb-entry "+(entry.name===pathName&&entry.directory?"wb-path ":"")+(column.ids.includes(entry.id)?"wb-selected ":"")+(active===depth&&column.focus===entry.id?"wb-focus":"")} onClick={e=>choose(depth,entry,e.shiftKey,e.metaKey||e.ctrlKey)} onDoubleClick={()=>{if(!pending.current&&!entry.directory){choose(depth,entry,false,false,false);setOpen(true);}}}>
+                  <span className={"wb-file-icon "+(entry.directory?"wb-folder-icon":"wb-document-icon")} aria-hidden="true"></span><span className="wb-name" title={entry.name}>{entry.name}</span>{entry.directory?<span className="wb-arrow" aria-hidden="true">›</span>:<small className="wb-size">{sizeLabel(entry.size)}</small>}
+                </div>)}
+                {!rows.length&&<p className="empty">沒有符合項目</p>}
+              </div>
+              <div className="wb-column-footer"><small>{column.ids.length>0&&depth===active?column.ids.length+" 項已選取":listing.skipped>0?"略過 "+listing.skipped+" 項":"唯讀"}</small>{total>1&&<div className="wb-pagination"><button aria-label="上一頁" disabled={page===0||busy} onClick={()=>patchColumn(depth,{page:page-1})}>‹</button><span>{page+1}/{total}</span><button aria-label="下一頁" disabled={page+1>=total||busy} onClick={()=>patchColumn(depth,{page:page+1})}>›</button></div>}</div>
+            </section>;
+          })}
+          {!columns.length&&<div className="wb-empty"><h2>選擇一個資料夾開始</h2><p>單擊即可展開下一層，檔案仍保留在原本的位置。</p><button className="wb-primary" disabled={busy} onClick={()=>void navigate("choose_root",{},"replace",0)}>選擇資料夾</button></div>}
+        </div>
+        <div className="wb-status" role="status">{busy?"讀取資料夾中…":view?entries.length+" 項 · 選取 "+current.ids.length+" 項":"尚未授權來源"}</div>
       </section>
-      <section className="wb-detail"><h2>檔案詳細資訊</h2>{selected?<><h3>{selected.name}</h3><p>{selected.directory?"資料夾":sizeLabel(selected.size)}</p><button disabled={busy} onClick={()=>{if(selected.directory)activate(selected);else setOpen(v=>!v);listRef.current?.focus()}}>{selected.directory?"開啟":open?"關閉預覽":"預覽"}</button>{open&&!selected.directory&&<div className="wb-preview">{error?<p>無法預覽</p>:!preview?<p>正在預覽…</p>:preview.kind==="native"?<p>請查看 macOS Quick Look 浮動視窗。</p>:preview.kind==="text"?<pre>{preview.content}</pre>:preview.kind==="image"?<img src={preview.content} alt={selected.name}/>:<p>此格式目前沒有內建預覽。</p>}</div>}</>:<p className="empty">請選取檔案</p>}</section>
-    </div><footer>唯讀模式 · 不搬移、不刪除、不上傳 · 隱藏及特殊項目已排除{view?("（略過 "+view.skipped+" 項）"):""}</footer>
+      {showDetail&&<section className="wb-detail"><h2>檔案詳細資訊</h2>{current.ids.length>1?<p>{current.ids.length} 項已選取（目前欄位）</p>:selected?<><h3 title={selected.name}>{selected.name}</h3><p>{selected.directory?"資料夾":sizeLabel(selected.size)}</p>{!selected.directory&&<button disabled={busy} onClick={()=>{setOpen(v=>!v);listRefs.current[active]?.focus({preventScroll:true});}}>{open?"關閉預覽":"預覽"}</button>}</>:null}
+        {open&&activeFile&&<div className="wb-preview">{error?<p>無法預覽</p>:!preview?<p>正在預覽…</p>:preview.kind==="native"?<p>請查看 macOS Quick Look 浮動視窗。</p>:preview.kind==="text"?<pre>{preview.content}</pre>:preview.kind==="image"?<img src={preview.content} alt={selected?.name??"預覽"}/>:<p>此格式目前沒有內建預覽。</p>}</div>}
+      </section>}
+    </div><footer>唯讀模式 · 不搬移、不刪除、不上傳 · 隱藏及特殊項目已排除</footer>
   </main>;
 }

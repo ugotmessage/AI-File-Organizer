@@ -9,6 +9,7 @@ use std::{io::Read, path::{Component, Path, PathBuf}, sync::Mutex};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 const MAX_ENTRIES: usize = 20_000;
+const MAX_DEPTH: usize = 32;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 fn err(e: impl std::fmt::Display) -> String { e.to_string() }
@@ -51,7 +52,7 @@ struct Entry { id: usize, name: String, directory: bool, size: u64 }
 pub struct Listing { generation: u64, root_label: String, relative_path: Vec<String>, entries: Vec<Entry>, truncated: bool, skipped: usize }
 struct Root { dir: Dir, label: String }
 #[derive(Default)]
-struct Browser { root: Option<Root>, listing: Option<Listing>, generation: u64 }
+struct Browser { root: Option<Root>, listings: Vec<Listing>, generation: u64 }
 #[derive(Default)]
 pub struct Store(Mutex<Browser>);
 impl Browser {
@@ -59,6 +60,11 @@ impl Browser {
         descend(&self.root.as_ref().ok_or("請先選擇資料夾")?.dir, names)
     }
     fn list(&mut self, names: Vec<String>) -> Result<Listing, String> {
+        let depth = names.len();
+        if depth > MAX_DEPTH { return Err("資料夾層級超過此版本限制".into()); }
+        if depth > 0 && self.listings.get(depth - 1).map(|p| p.relative_path.as_slice()) != Some(&names[..depth-1]) {
+            return Err("上層清單已變更，請重新選取".into());
+        }
         let dir = self.open_dir(&names)?;
         let mut entries = Vec::new();
         let mut skipped = 0;
@@ -74,11 +80,19 @@ impl Browser {
         }
         self.generation += 1;
         let listing = Listing { generation: self.generation, root_label: self.root.as_ref().ok_or("沒有來源")?.label.clone(), relative_path: names, entries, truncated, skipped };
-        self.listing = Some(listing.clone());
+        // Keep visible ancestors valid; invalidate replaced columns and descendants.
+        self.listings.truncate(depth);
+        self.listings.push(listing.clone());
         Ok(listing)
     }
     fn current(&self, generation: u64) -> Result<&Listing, String> {
-        self.listing.as_ref().filter(|v| v.generation == generation).ok_or("清單已變更，請重新選取".into())
+        self.listings.iter().find(|v| v.generation == generation).ok_or("清單已變更，請重新選取".into())
+    }
+    fn focus_column(&mut self, generation: u64) -> Result<Listing, String> {
+        let listing = self.current(generation)?.clone();
+        self.open_dir(&listing.relative_path)?;
+        self.listings.truncate(listing.relative_path.len() + 1);
+        Ok(listing)
     }
     fn snapshot(&self, generation: u64, id: usize) -> Result<(String, Vec<u8>), String> {
         let listing = self.current(generation)?;
@@ -126,7 +140,7 @@ pub async fn choose_root(app: AppHandle, store: State<'_, Store>) -> Result<Opti
     let root = root_from(&home, &path)?;
     let mut browser = store.0.lock().map_err(err)?;
     // Preserve previous view if the newly chosen directory cannot be read.
-    let mut next = Browser { generation: browser.generation, root: Some(root), listing: None };
+    let mut next = Browser { generation: browser.generation, root: Some(root), listings: Vec::new() };
     let listing = next.list(vec![])?;
     *browser = next;
     Ok(Some(listing))
@@ -143,9 +157,13 @@ pub async fn browse_enter(store: State<'_, Store>, generation: u64, id: usize) -
 #[tauri::command]
 pub async fn browse_up(store: State<'_, Store>, generation: u64) -> Result<Listing, String> {
     let mut browser = store.0.lock().map_err(err)?;
-    let mut names = browser.current(generation)?.relative_path.clone();
-    names.pop();
-    browser.list(names)
+    let depth = browser.current(generation)?.relative_path.len().saturating_sub(1);
+    let parent = browser.listings.get(depth).ok_or("沒有上層清單")?.generation;
+    browser.focus_column(parent)
+}
+#[tauri::command]
+pub async fn browse_focus(store: State<'_, Store>, generation: u64) -> Result<Listing, String> {
+    store.0.lock().map_err(err)?.focus_column(generation)
 }
 #[tauri::command]
 pub async fn browse_refresh(store: State<'_, Store>, generation: u64) -> Result<Listing, String> {
@@ -219,9 +237,36 @@ mod tests {
         let id = l.entries.iter().find(|e| e.name == "a.txt").unwrap().id;
         assert_eq!(b.snapshot(l.generation, id).unwrap().1, b"hello");
         assert!(b.snapshot(l.generation, 999).is_err());
-        b.list(vec!["sub".into()]).unwrap();
+        let sub = b.list(vec!["sub".into()]).unwrap();
+        // Visible parent entries can still be selected and previewed.
+        assert_eq!(b.snapshot(l.generation, id).unwrap().1, b"hello");
+        b.focus_column(l.generation).unwrap();
+        assert!(b.current(sub.generation).is_err());
+        b.list(vec![]).unwrap();
         assert!(b.snapshot(l.generation, id).is_err());
         assert!(b.list(vec!["..".into()]).is_err());
+    }
+    #[test]
+    fn folder_columns_prune_only_replaced_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("test");
+        std::fs::create_dir_all(root.join("A").join("deep")).unwrap();
+        std::fs::create_dir_all(root.join("B")).unwrap();
+        std::fs::write(root.join("A").join("deep").join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("B").join("b.txt"), b"b").unwrap();
+        let mut b = Browser { root: Some(root_from(home.path(), &root).unwrap()), ..Default::default() };
+        let top = b.list(vec![]).unwrap();
+        let a = b.list(vec!["A".into()]).unwrap();
+        let deep = b.list(vec!["A".into(), "deep".into()]).unwrap();
+        assert_eq!(b.snapshot(deep.generation, 0).unwrap().1, b"a");
+        let branch = b.list(vec!["B".into()]).unwrap();
+        assert!(b.current(top.generation).is_ok());
+        assert!(b.current(a.generation).is_err());
+        assert!(b.snapshot(deep.generation, 0).is_err());
+        assert_eq!(b.snapshot(branch.generation, 0).unwrap().1, b"b");
+        b.focus_column(top.generation).unwrap();
+        assert!(b.current(branch.generation).is_err());
+        assert!(b.list(vec!["B".into(), "deep".into()]).is_err());
     }
     #[test]
     fn lists_one_thousand_fixtures() {

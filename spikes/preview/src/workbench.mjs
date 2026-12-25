@@ -15,3 +15,15 @@ export function selectEntry(ids,id,ordered,anchor,extend,toggle) {
   if(toggle)return ids.includes(id)?ids.filter(x=>x!==id):[...ids,id];
   return [id];
 }
+
+// A branch replacement keeps ancestor state (including independent scroll/page
+// and selection), but discards the replaced column and every deeper column.
+export function replaceBranch(columns, depth, next) {
+  return [...columns.slice(0,depth),next];
+}
+export function collapseAfter(columns, depth) {
+  return columns.slice(0,depth+1);
+}
+export function shouldExpand(entry, extend=false, toggle=false) {
+  return entry.directory && !extend && !toggle;
+}
