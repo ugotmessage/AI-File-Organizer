@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "test": "node --test keyboard.test.mjs native-queue.test.mjs"
+    "test": "node --test keyboard.test.mjs native-queue.test.mjs workbench.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

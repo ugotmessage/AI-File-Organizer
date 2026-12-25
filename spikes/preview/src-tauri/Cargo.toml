@@ -8,10 +8,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+cap-std = "4"
+cap-fs-ext = "4"
+base64 = "0.22"
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["sync"] }
