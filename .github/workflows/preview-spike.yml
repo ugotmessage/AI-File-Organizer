@@ -4,6 +4,7 @@ on:
     paths:
       - 'spikes/preview/**'
       - '.github/workflows/preview-spike.yml'
+      - 'docs/adr/0001-preview-spike.md'
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +20,8 @@ jobs:
         working-directory: spikes/preview
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -30,6 +33,52 @@ jobs:
       - run: npm install
       - run: npm test
       - run: npm run build
-      - run: npm run tauri -- build --no-bundle
-      - if: runner.os == 'macOS'
+      - name: Compile native harness
+        if: runner.os == 'macOS'
         run: swiftc native/QuickLookSpike.swift -o native/quicklook-spike -framework AppKit -framework QuickLookUI
+      - name: Generate macOS bundle icon
+        if: runner.os == 'macOS'
+        run: |
+          cp src-tauri/icons/icon.png "$RUNNER_TEMP/aifo-icon.png"
+          npm run tauri -- icon "$RUNNER_TEMP/aifo-icon.png" --output src-tauri/icons
+      - name: Build macOS test application
+        if: runner.os == 'macOS'
+        run: npm run tauri -- build --bundles app --config '{"bundle":{"active":true,"icon":["icons/icon.icns","icons/icon.png"]}}'
+      - name: Test native fixture safety
+        if: runner.os == 'macOS'
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml
+      - name: Pack macOS test application
+        if: runner.os == 'macOS'
+        run: |
+          app="src-tauri/target/release/bundle/macos/AIFO Preview Spike.app"
+          test -d "$app"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          mkdir -p artifacts
+          ditto -c -k --keepParent "$app" artifacts/AIFO-Preview-Spike-macOS.zip
+          test -s artifacts/AIFO-Preview-Spike-macOS.zip
+      - name: Build Windows portable test application
+        if: runner.os == 'Windows'
+        run: npm run tauri -- build --no-bundle
+      - name: Stage Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Copy-Item src-tauri/target/release/aifo-preview-spike.exe artifacts/AIFO-Preview-Spike-Windows.exe -ErrorAction Stop
+      - name: Upload macOS test application
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIFO-Preview-Spike-macOS-${{ runner.arch }}
+          path: spikes/preview/artifacts/AIFO-Preview-Spike-macOS.zip
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Windows test application
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIFO-Preview-Spike-Windows-${{ runner.arch }}
+          path: spikes/preview/artifacts/AIFO-Preview-Spike-Windows.exe
+          if-no-files-found: error
+          retention-days: 14
